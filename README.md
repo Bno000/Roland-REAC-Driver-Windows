@@ -10,8 +10,8 @@ This project replaces one file, Roland's `ndisapi.dll`, with a compatible implem
 that talks to the **current, signed Windows Packet Filter driver** from NT Kernel instead.
 REAC.dll, REAC Panel and the rest of Roland's software are left untouched.
 
-> **Status:** working with REAC Driver 2.0 (REAC.dll 2.0.0.000) on 64-bit Windows,
-> recording into an ASIO DAW.
+> **Status (v2.0):** working with REAC Driver 2.0 (REAC.dll 2.0.0.000) on 64-bit Windows 11,
+> recording into **Reaper** and **Waves Tracks Live**.
 
 ---
 
@@ -60,17 +60,10 @@ Download the latest release (or build it yourself, see [Building](#building)) an
 The 64-bit DLL serves 64-bit DAWs, and the 32-bit DLL serves 32-bit hosts and REAC Panel's
 32-bit components. Install both.
 
-### 5. Configure the NIC per Roland's instructions, Instead selecting WinPK Filter Lightweight Filter as the only service on the NIC.
-<img width="363" height="468" alt="image" src="https://github.com/user-attachments/assets/40700b7f-89b2-4b80-b023-da0d4f8accb6" />
-
-
-### 6. Start REAC Panel
+### 5. Start REAC Panel
 
 Open REAC Panel, select the Ethernet adapter connected to your REAC network, and check that
 the status reaches **Locked**. Then select the REAC ASIO driver in your DAW.
-
-
-<img width="784" height="450" alt="image" src="https://github.com/user-attachments/assets/59044d30-3a7e-40f4-93b5-39204e11a3b1" />
 
 ---
 
@@ -83,12 +76,14 @@ with **Capture → Capture Win32** turned on, then start REAC Panel or your DAW.
 A healthy start looks like this:
 
 ```
-[reac-ndisapi] CNdisApi("RDEANDIS") -> \\.\NDISRD opened (err 0)
+[reac-ndisapi] [tid ...] v2.0 x64 loaded into reaper.exe (pid ...), signal-rate emulation ON, trace OFF
+[reac-ndisapi] [tid ...] CNdisApi("RDEANDIS") obj ... -> \\.\NDISRD opened (err 0)
 [reac-ndisapi] SetHwPacketFilter(adapter 1, 0x20) -> 1
 [reac-ndisapi] SetAdapterMode(adapter 1, 0x58) -> 1
 [reac-ndisapi] SetPacketEvent(adapter 1, event ...) -> 1
-[reac-ndisapi] SetPacketSignalRate(adapter 1, 96) accepted, ignored
-[reac-ndisapi] rx 4000/s (REAC bcast 4000/s), empty-queue .../s, rx err 0/s, tx .../s, tx err 0/s
+[reac-ndisapi] SetPacketSignalRate(adapter 1, 96) emulated
+[reac-ndisapi] pump for adapter 1 started (rate 96)
+[reac-ndisapi] rx 4000/s (REAC bcast 4000/s), REAC wakes ~42/s, empty .../s, pumped 4000/s, ring drops 0/s, ...
 ```
 
 | What you see | What it means |
@@ -100,6 +95,34 @@ A healthy start looks like this:
 | `rx` near 0/s | No packets are being delivered. Check the selected adapter and the cable. |
 | `rx` normal but `REAC bcast` near 0/s | Traffic is arriving but it isn't REAC. Wrong adapter, or REAC isn't reaching this port. |
 | `rx err` or `tx err` above 0 | Send the DebugView log with your bug report. |
+
+### The DAW freezes when you select REAC
+
+Some hosts load **every** registered ASIO driver when they build their device list, not just
+the one you pick. Waves Tracks Live does this through PortAudio. If any installed ASIO driver
+hangs while loading, the whole host freezes, and it looks like REAC's fault.
+
+On the test machine, a leftover virtual sound card driver (`Digisyn-vSndCard`) hung Tracks
+Live every time REAC was selected, while Reaper, which loads only the chosen driver, was fine.
+
+1. List the registered ASIO drivers (admin Command Prompt):
+   ```
+   reg query HKLM\SOFTWARE\ASIO /s
+   ```
+2. For any driver you don't use, back up its entry and remove it from the list. The software
+   stays installed; double-click the `.reg` file to restore it:
+   ```
+   reg export "HKLM\SOFTWARE\ASIO\<name>" "%USERPROFILE%\Desktop\<name>.reg"
+   reg delete "HKLM\SOFTWARE\ASIO\<name>" /f
+   ```
+3. If the host still freezes, create a dump while it's frozen (Task Manager → Details →
+   right-click the process → **Create dump file**) and attach it to your bug report, together
+   with the DebugView log. The dump shows which driver the host is stuck loading.
+
+Run **one REAC host at a time** (REAC Panel or one DAW). Each one registers its own packet
+event on the adapter, and two of them on the same adapter can compete for the same packets.
+
+### Roland's network driver entry
 
 If Roland's installer added the "Roland Ethernet Audio Network Driver" to your network
 adapter, it does nothing on Windows 10 or 11. You can leave it or uninstall it from the
@@ -118,15 +141,44 @@ with the same C++ export names, on top of the stock Windows Packet Filter driver
 | Control codes | `0x830020C0`... | Same | Passes them through |
 | Adapter list, mode, event and OID structures | WinpkFilter 3.0.8 | Same layout | Passes them through |
 | Frame data in the packet buffer | +0x14 (x86) / +0x1C (x64) | +0x34 | Copies each packet through a buffer in the driver's layout |
-| `SetPacketSignalRate` | Roland-only control code `0x830030C0` | Doesn't exist | Accepted and ignored |
+| `SetPacketSignalRate` | Roland-only control code `0x830030C0` | Doesn't exist | Emulated: wakes REAC once every N packets |
 | 32-bit callers on 64-bit Windows | Converted to 64-bit structures | Same | Converts to 64-bit structures |
 
-`SetPacketSignalRate` told Roland's driver to wake REAC once every N packets instead of on
-every packet. The stock driver wakes it on every packet, and REAC reads the queue until it's
-empty each time it wakes, so ignoring the call loses nothing.
+`SetPacketSignalRate` tells Roland's driver to wake REAC once every N packets (REAC asks for 96)
+instead of on every packet. The stock driver can't do that, so the DLL runs a small high-priority
+thread per adapter that moves packets from the driver into a buffer and wakes REAC once every N.
+To turn this off and wake REAC on every packet, set the environment variable
+`REAC_NDISAPI_SIGNALRATE=0`.
+
+The device is opened for overlapped I/O, like Roland's DLL, so REAC's threads can use the
+driver at the same time.
+
+Set `REAC_NDISAPI_TRACE=1` to log every call. Any driver call that takes longer than 100 ms
+is always logged as `SLOW IOCTL`.
 
 Adapter handles given to REAC are small integers (1–32) that map to the driver's 64-bit
 handles. The table is refreshed every time REAC lists the adapters.
+
+## Changelog
+
+**v2.0**
+- Emulates `SetPacketSignalRate` as Roland's driver did: a per-adapter pump thread buffers
+  packets and wakes REAC once every N (REAC asks for 96, about 42 wake-ups a second at 48 kHz)
+  instead of on every packet.
+- Opens the device for overlapped I/O like Roland's DLL, so REAC's threads can use the driver
+  concurrently.
+- Diagnostics: thread IDs, host process and build on load, `SLOW IOCTL` warnings,
+  `REAC_NDISAPI_TRACE=1` per-call tracing, `REAC_NDISAPI_SIGNALRATE=0` to turn the emulation off.
+
+**v1.0**
+- First release: the 13 `CNdisApi` functions REAC.dll imports, on the stock Windows Packet
+  Filter driver, for 32-bit and 64-bit REAC.dll.
+
+## Related
+
+[`reac-fakeslave`](#) is a separate Windows tool that joins a REAC network as a slave box, so
+a stagebox on **M** has a complete network and can be controlled. It is built on FreeREAC's
+libreac and is **GPL-3.0**, so it is kept outside this MIT-licensed repository.
 
 ## Building
 
@@ -164,6 +216,9 @@ things, that agreement:
 - prohibits loaning, renting, leasing, sublicensing or transferring the software to a third party
 - prohibits modifying, reverse engineering, decompiling or disassembling the software
 
+**Don't add Roland's files** (REAC.dll, REACPanel.exe, REACResource.dll, Roland's `ndisapi.dll`,
+`rdeandis.sys`, or the installer) to this repository or its releases.
+Point users to Roland's download page instead.
 
 ### NT Kernel Windows Packet Filter
 
@@ -180,7 +235,7 @@ the Windows Packet Filter driver under NT Kernel's terms. Check whether you need
 
 ### This project
 
-Released under the MIT license in [`LICENSE`](LICENSE).
+Released under the licence in [`LICENSE`](LICENSE).
 
 This project is not affiliated with, endorsed by, or supported by Roland Corporation or
 NT Kernel. "Roland", "REAC" and "V-Mixing System" are trademarks of Roland Corporation.
