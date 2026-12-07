@@ -54,8 +54,8 @@ Download the latest release (or build it yourself, see [Building](#building)) an
 
 | From this repo | To |
 |---|---|
-| `out/x64/ndisapi.dll` | `C:\Program Files\Roland\REACDriver\` |
-| `out/x86/ndisapi.dll` | `C:\Program Files (x86)\Roland\REACDriver\` |
+| `x64/ndisapi.dll` | `C:\Program Files\Roland\REACDriver\` |
+| `x86/ndisapi.dll` | `C:\Program Files (x86)\Roland\REACDriver\` |
 
 The 64-bit DLL serves 64-bit DAWs, and the 32-bit DLL serves 32-bit hosts and REAC Panel's
 32-bit components. Install both.
